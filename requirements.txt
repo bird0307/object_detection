@@ -1,0 +1,22 @@
+# requirements
+# Core dependencies for the WebDataset functionality
+webdataset==1.0.2
+pycocotools==2.0.10
+
+# Core deep learning framework dependencies
+lightning>=2.5.0,<2.6.0
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.5.1
+torchvision==0.20.1
+torchaudio==2.5.1
+transformers==4.57.1
+torchmetrics==1.8.2
+timm==1.0.21
+tensorboard==2.20.0
+
+# Utility libraries used in the script
+tqdm
+albumentations==2.0.8
+opencv-python-headless==4.12.0.88
+lmdb==1.7.5
+effdet==0.4.1
