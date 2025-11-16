@@ -10,7 +10,7 @@ BATCH_SIZE = 8
 NUM_WORKERS = 4
 NUM_CLASSES = 90  # COCO has 90 classes
 LEARNING_RATE = 1e-4
-MAX_EPOCHS = 50
+MAX_EPOCHS = 10
 TRAIN_LMDB_PATH = "/mnt/c/datasets/lmdb/coco/train2017"  # <-- MUST EDIT
 VAL_LMDB_PATH = "/mnt/c/datasets/lmdb/coco/val2017"  # <-- MUST EDIT
 
