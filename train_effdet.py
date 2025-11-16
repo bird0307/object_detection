@@ -1,7 +1,10 @@
+import os
 import lightning as L
 from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.loggers import CometLogger
 from datasets.coco.coco_lmdb_datamodule import CocoLMDBDataModule
 from model.effdet_lightning import EfficientDetModule
+from utils.comet_logging_callback import CometLoggerImageCallback
 
 
 # --- Configuration (EDIT THESE) ---
@@ -17,8 +20,11 @@ VAL_LMDB_PATH = "/mnt/c/datasets/lmdb/coco/val2017"  # <-- MUST EDIT
 # Optional: Use only N random samples
 # TRAIN_SAMPLES_N = 1000
 TRAIN_SAMPLES_N = 1000  # Set to None to use full dataset
-# --- End Configuration ---
 
+# --- CometML Configuration ---
+COMET_PROJECT_NAME = "object-detection"  # <-- EDIT THIS
+COMET_EXPERIMENT_NAME = "effdet-d0-baseline"  # <-- EDIT THIS
+# --- End Configuration ---
 
 # --- 1. Set Seed ---
 L.seed_everything(42, workers=True)
@@ -42,21 +48,34 @@ model = EfficientDetModule(
     num_classes=NUM_CLASSES,
     lr=LEARNING_RATE,
     max_epochs=MAX_EPOCHS,
+    debug=False,
+)
+
+# --- 4. Initialize Logger ---
+# Assumes your API key is set in your environment variables
+# (e.g., COMET_API_KEY)
+comet_logger = CometLogger(
+    api_key=os.environ["COMET_API_KEY"],
+    project=COMET_PROJECT_NAME,
+    name=COMET_EXPERIMENT_NAME,
 )
 
 checkpoint_callback = ModelCheckpoint(monitor="val/loss", save_top_k=1, mode="min")
+image_logger_callback = CometLoggerImageCallback(
+    log_every_n_epochs=1, log_first_n_batches=2
+)
 
-# --- 4. Initialize Trainer ---
+# --- 5. Initialize Trainer ---
 # This is a minimal trainer setup
 trainer = L.Trainer(
     max_epochs=MAX_EPOCHS,
     accelerator="auto",
     devices="auto",
-    logger=True,  # Uses TensorBoardLogger by default
-    callbacks=[checkpoint_callback],
+    logger=comet_logger,  # Uses TensorBoardLogger by default
+    callbacks=[checkpoint_callback, image_logger_callback],
 )
 
-# --- 5. Start Training ---
+# --- 6. Start Training ---
 print("Starting training...")
 trainer.fit(model, datamodule=datamodule)
 

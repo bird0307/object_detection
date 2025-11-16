@@ -27,6 +27,7 @@ class EfficientDetModule(L.LightningModule):
         num_classes: int = 90,
         lr: float = 1e-4,
         max_epochs: int = 50,
+        debug: bool = False,  # You can leave this in, it's harmless
     ):
         """
         Initializes the model, loss function, and metrics.
@@ -44,57 +45,43 @@ class EfficientDetModule(L.LightningModule):
         # 3. Create ONE base model
         base_model = EfficientDet(config, pretrained_backbone=True)
 
-        # 4. Create the 'train' wrapper (reverting to original structure)
-        # This wrapper takes raw images and targets, and returns the loss
+        # 4. Create the 'train' wrapper
         self.model = DetBenchTrain(base_model, config)
 
-        # 5. Create the 'eval' wrapper (reverting to original structure)
-        # This wrapper takes raw images and returns final NMS-applied detections
+        # 5. Create the 'eval' wrapper
         self.model_eval = DetBenchPredict(base_model)
         self.model_eval.model = base_model  # Share the base model
 
-        # 6. Stand-alone loss function (still needed for val loss)
+        # 6. Stand-alone loss function
         self.loss_fn = DetectionLoss(config)
 
         # 7. mAP metric
-        # We will feed it normalized boxes, so format is still xyxy
         self.val_map = MeanAveragePrecision(box_format="xyxy")
 
     def _format_targets(self, targets: list) -> dict:
         """
         Converts the target format from our DataModule (list of dicts)
         to the format expected by the effdet loss function (dict of batched tensors).
-
-        We are reverting to the 2-element tensors for size/scale, as this
-        is correct for the DetBenchTrain loss calculation.
         """
         target_boxes = [t["bbox"] for t in targets]
         target_classes = [t["cls"] for t in targets]
 
-        # 1. Get img_size and calculate img_scale
         img_sizes_list = []
         img_scales_list = []
         for t in targets:
             orig_h, orig_w = t["img_size"]
-
-            # Use 2-element tensors [h, w]
             img_sizes_list.append(torch.tensor([orig_h, orig_w], device=self.device))
-
             scale_h = self.hparams.img_size / orig_h.float()
             scale_w = self.hparams.img_size / orig_w.float()
-
-            # Use 2-element tensors [scale_h, scale_w]
             img_scales_list.append(torch.tensor([scale_h, scale_w], device=self.device))
 
         img_sizes_tensor = torch.stack(img_sizes_list)
         img_scales_tensor = torch.stack(img_scales_list)
 
-        # 2. Calculate num_positives
         num_positives = torch.tensor(
             [t["cls"].shape[0] for t in targets], dtype=torch.int64, device=self.device
         )
 
-        # 3. Pad the bounding boxes and classes
         max_boxes = 0
         if num_positives.sum() > 0:
             max_boxes = max(t.shape[0] for t in target_boxes)
@@ -115,20 +102,15 @@ class EfficientDetModule(L.LightningModule):
             "bbox": padded_boxes,
             "cls": padded_classes,
             "label_num_positives": num_positives,
-            "img_size": img_sizes_tensor,  # (B, 2)
-            "img_scale": img_scales_tensor,  # (B, 2)
+            "img_size": img_sizes_tensor,
+            "img_scale": img_scales_tensor,
         }
 
     def training_step(self, batch, batch_idx):
         images, targets = batch
         target_for_loss = self._format_targets(targets)
-
-        # DetBenchTrain's forward pass computes the loss directly
-        # In train() mode, this does not call the broken detection code.
         loss_dict = self.model(images, target_for_loss)
-
         loss = loss_dict["loss"]
-
         self.log("train/loss", loss, prog_bar=True)
         self.log_dict(
             {f"train/{k}": v for k, v in loss_dict.items() if k != "loss"},
@@ -142,13 +124,9 @@ class EfficientDetModule(L.LightningModule):
         images, targets = batch
 
         # --- 1. Calculate Validation Loss ---
-        # We MUST use the DetBenchTrain wrapper (self.model) to compute the loss.
         targets_loss = self._format_targets(targets)
-        # Force self.model (DetBenchTrain) into TRAIN mode to calculate loss.
-        # This avoids its broken eval-mode path.
         self.model.train()
         loss_dict = self.model(images, targets_loss)
-        # Put it back into eval mode for the rest of the validation loop
         self.model.eval()
 
         loss = loss_dict["loss"]
@@ -161,23 +139,16 @@ class EfficientDetModule(L.LightningModule):
         )
 
         # --- 2. Calculate Validation Metrics (mAP) ---
-        # Get final NMS-applied detections from the EVAL wrapper
-        #
-        # --- THIS IS THE FIX ---
-        # We call model_eval *without* img_scales or img_sizes.
-        # This bypasses the broken clipping and scaling functions.
-        # Detections will be (0, 1) normalized yxyx.
+        # These predictions are in SCALED (0-512) pixel coordinates
         detections_final = self.model_eval(images)
 
         preds_for_metric = []
         for d in detections_final:
-            boxes_yxyx_norm = d[:, :4]  # These are (0, 1) normalized
+            boxes_yxyx_scaled = d[:, :4]
             preds_for_metric.append(
                 {
-                    # Convert normalized yxyx -> normalized xyxy
-                    "boxes": boxes_yxyx_norm[
-                        :, [1, 0, 3, 2]
-                    ],  # [x_min, y_min, x_max, y_max]
+                    # Convert scaled yxyx -> scaled xyxy
+                    "boxes": boxes_yxyx_scaled[:, [1, 0, 3, 2]],
                     "scores": d[:, 4],
                     "labels": d[:, 5].int(),
                 }
@@ -185,31 +156,66 @@ class EfficientDetModule(L.LightningModule):
 
         targets_for_metric = []
         for t in targets:
-            # t["bbox"] is from our collate_fn, scaled to (0, 512)
+            # These boxes are also in SCALED (0-512) pixel coordinates
+            # (from our collate_fn)
             boxes_yxyx_scaled = t["bbox"]
 
             # --- THIS IS THE FIX ---
-            # Normalize the target boxes to (0, 1) to match the preds
-            # We assume all images are 512x512 at this point
-            boxes_yxyx_norm = boxes_yxyx_scaled / self.hparams.img_size
+            # We must NOT normalize them. We use the scaled boxes directly.
 
             targets_for_metric.append(
                 {
-                    # Convert normalized yxyx -> normalized xyxy
-                    "boxes": boxes_yxyx_norm[
-                        :, [1, 0, 3, 2]
-                    ],  # [x_min, y_min, x_max, y_max]
-                    "labels": t["cls"].int(),
+                    # Convert scaled yxyx -> scaled xyxy
+                    "boxes": boxes_yxyx_scaled[:, [1, 0, 3, 2]],
+                    "labels": t["cls"].int() - 1,  # Keep the 1-90 -> 0-89 fix
                 }
             )
 
         # Update the mAP metric
         self.val_map.update(preds_for_metric, targets_for_metric)
 
+        # --- 3. DEBUGGING BLOCK ---
+        # (This code will no longer be reached if you turn off debug,
+        # but it's safe to leave in)
+        if self.hparams.debug and batch_idx == 0:
+            print("\n" + "=" * 50)
+            print("--- DEBUG: preds_for_metric (Batch 0) ---")
+            print(f"(List of {len(preds_for_metric)} dicts)")
+            for i, p in enumerate(preds_for_metric):
+                print(f"  Image {i}:")
+                print(f"    boxes shape: {p['boxes'].shape}")
+                if p["boxes"].shape[0] > 0:
+                    print(
+                        f"    boxes (min/max): {p['boxes'].min():.4f} / {p['boxes'].max():.4f}"
+                    )
+                    print(
+                        f"    labels (min/max): {p['labels'].min()} / {p['labels'].max()}"
+                    )
+            print("=" * 50)
+
+            print("--- DEBUG: targets_for_metric (Batch 0) ---")
+            print(f"(List of {len(targets_for_metric)} dicts)")
+            for i, t in enumerate(targets_for_metric):
+                print(f"  Image {i}:")
+                print(f"    boxes shape: {t['boxes'].shape}")
+                if t["boxes"].shape[0] > 0:
+                    print(
+                        f"    boxes (min/max): {t['boxes'].min():.4f} / {t['boxes'].max():.4f}"
+                    )
+                    print(
+                        f"    labels (min/max): {t['labels'].min()} / {t['labels'].max()}"
+                    )
+            print("=" * 50)
+
+            raise RuntimeError("Debug step complete. Stopping training.")
+
+        return {
+            "images": images,
+            "preds": preds_for_metric,
+            "targets": targets_for_metric,
+        }
+
     def on_validation_epoch_end(self):
-        """
-        Called at the end of the validation epoch to compute and log mAP.
-        """
         map_metrics_raw = self.val_map.compute()
         map_metrics_to_log = {
             k: v for k, v in map_metrics_raw.items() if v.numel() == 1
@@ -218,9 +224,6 @@ class EfficientDetModule(L.LightningModule):
         self.val_map.reset()
 
     def configure_optimizers(self):
-        """
-        Configures the optimizer and learning rate scheduler.
-        """
         optimizer = AdamW(self.parameters(), lr=self.hparams.lr)
         scheduler = CosineAnnealingLR(optimizer, T_max=self.hparams.max_epochs)
         return {
